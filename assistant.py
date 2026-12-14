@@ -10,7 +10,7 @@ from vault_search import search_vault, index_vault, get_note
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
-from telegram import Update
+from telegram import ForceReply, Update
 from telegram.ext import (
     ApplicationBuilder,
     CommandHandler,
@@ -105,7 +105,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/notes - View recent notes\n"
         "/help - Show commands\n"
         "/reset - Clear conversation history\n"
-        "/capture <text> - Save a note to Obsidian\n\n"
+        "/capture <text> - Save a note to Obsidian\n"
+        "/reflect - Start an evening field note\n\n"
         "Or just send me a message.",
     )
 
@@ -171,6 +172,10 @@ async def chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     user_message = message.text or ""
+    if is_reflection_reply(message, context.bot.id):
+        await save_capture(update, user_message, reflection=True)
+        return
+
     if context.user_data is None:
         return
 
@@ -252,7 +257,7 @@ async def search_notes(update, context):
 
     await reply_text(update, message[:4000], parse_mode=None)
 
-def capture_to_vault(content: str) -> str:
+def capture_to_vault(content: str, *, reflection: bool = False) -> str:
     configured_path = os.getenv("OBSIDIAN_VAULT")
     if not configured_path:
         raise ValueError("Set OBSIDIAN_VAULT in .env first.")
@@ -275,14 +280,16 @@ def capture_to_vault(content: str) -> str:
     )
     destination = inbox / filename
 
+    heading = REFLECTION_HEADING if reflection else "Capture"
+    extra_tag = "  - reflection\n" if reflection else ""
     markdown = (
         "---\n"
         f"created: {now.isoformat()}\n"
         "source: telegram\n"
         "tags:\n"
-        "  - inbox\n"
+        f"  - inbox\n{extra_tag}"
         "---\n\n"
-        f"# Capture — {now:%Y-%m-%d %H:%M}\n\n"
+        f"# {heading} — {now:%Y-%m-%d %H:%M}\n\n"
         f"{content}\n"
     )
 
@@ -313,8 +320,14 @@ async def capture_note(
         await reply_text(update, "Usage: /capture Your idea goes here")
         return
 
+    await save_capture(update, content)
+
+
+async def save_capture(update, content, *, reflection=False, voice=False):
     try:
-        relative_path = await asyncio.to_thread(capture_to_vault, content)
+        relative_path = await asyncio.to_thread(
+            capture_to_vault, content, reflection=reflection
+        )
     except ValueError as error:
         await reply_text(update, str(error))
         return
@@ -326,9 +339,14 @@ async def capture_note(
         )
         return
 
+    label = "Saved to Obsidian"
+    if reflection:
+        label = "Saved reflection to Obsidian"
+    elif voice:
+        label = "Saved voice note to Obsidian"
     await reply_text(
         update,
-        f"Saved to Obsidian:\n{relative_path}",
+        f"{label}:\n{relative_path}",
         parse_mode=None,
     )
 
@@ -366,7 +384,7 @@ async def capture_voice(
             return
 
         transcript = await client.audio.transcriptions.create(
-            model="gpt-transcribe",
+            model="gpt-4o-mini-transcribe",
             file=("voice.ogg", audio, "audio/ogg"),
         )
         content = transcript.text.strip()
@@ -382,21 +400,8 @@ async def capture_voice(
         await message.reply_text("I couldn't make out any speech in that recording.")
         return
 
-    try:
-        relative_path = await asyncio.to_thread(capture_to_vault, content)
-    except ValueError as error:
-        await message.reply_text(str(error))
-        return
-    except OSError:
-        logger.exception("Voice capture save failed")
-        await message.reply_text(
-            "I transcribed the recording but couldn't save it to Obsidian."
-        )
-        return
-
-    await message.reply_text(
-        f"Saved voice note to Obsidian:\n{relative_path}",
-        parse_mode=None,
+    await save_capture(
+        update, content, reflection=is_reflection_reply(message, context.bot.id), voice=True
     )
 
 
@@ -498,6 +503,36 @@ async def ask_notes(update, context):
             "I couldn't answer that question. Check PowerShell for details.",
         )
 
+REFLECTION_HEADING = "Evening field note"
+REFLECTION_PROMPT = (
+    f"{REFLECTION_HEADING}\n\n"
+    "What’s one moment from today I want to remember?\n"
+    "What am I still carrying from today?\n"
+    "What would I like to set down tonight or make room for tomorrow?\n\n"
+    "Pick whichever question speaks to you. "
+    "Reply with a few words or a voice note."
+)
+
+
+async def reflect(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not await check_access(update):
+        return
+
+    await reply_text(
+        update,
+        REFLECTION_PROMPT,
+        reply_markup=ForceReply(input_field_placeholder="One moment from today…"),
+    )
+
+
+def is_reflection_reply(message, bot_id: int) -> bool:
+    prompt = message.reply_to_message
+    return bool(
+        prompt
+        and prompt.from_user
+        and prompt.from_user.id == bot_id
+        and prompt.text == REFLECTION_PROMPT
+    )
 
 def main():
     if not OWNER_ID or not OWNER_ID.isdigit():
@@ -521,6 +556,7 @@ def main():
     app.add_handler(CommandHandler("reset", reset))
 
     # Obsidian commands
+    app.add_handler(CommandHandler("reflect", reflect))
     app.add_handler(CommandHandler("capture", capture_note))
     app.add_handler(CommandHandler("search", search_notes))
     app.add_handler(CommandHandler("index", index_command))
